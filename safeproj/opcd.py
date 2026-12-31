@@ -60,6 +60,21 @@ def evidence_logits(model, prefix, tokens):
     return model.base.get_output_embeddings()(hidden)[:, : len(model.tokenizer)]
 
 
+def full_vocab_vanilla(student, teacher, verdict_s, verdict_t):
+    """Historical EVADE baseline. Give the verdict token the same mass as each evidence token."""
+    if student is not None:
+        verdict_s = torch.cat([student, verdict_s])
+        verdict_t = torch.cat([teacher, verdict_t])
+    p = verdict_s.float().log_softmax(-1)
+    q = verdict_t.detach().float().log_softmax(-1)
+    return (p.exp() * (p - q)).sum(-1).mean()
+
+
+def decision_distribution(model, batch):
+    hidden = model.hidden(batch)[:, -1]
+    return model.base.get_output_embeddings()(hidden)[:, : len(model.tokenizer)]
+
+
 class Online:
     def __init__(self, student, args):
         self.student = student
@@ -71,18 +86,29 @@ class Online:
             if args.rules is None:
                 raise ValueError("EVADE OPCD needs teacher context via --rules")
             self.policy = prompts.evade_policy(args.rules.read_text(encoding="utf-8"))
-        self.limit = args.max_evidence_tokens
-        self.weight = args.evidence_weight
+        self.vanilla = args.vanilla_opcd
+        self.limit = (
+            (128 if args.task == "hm" else 64)
+            if args.max_evidence_tokens is None
+            else args.max_evidence_tokens
+        )
+        self.weight = (
+            (0.5 if args.task == "math" else 0.7)
+            if args.evidence_weight is None
+            else args.evidence_weight
+        )
         if self.limit < 1 or not 0 < self.weight < 1:
             raise ValueError("Require a positive evidence cap and a weight in (0, 1)")
 
     def loss(self, row, root, target, trust):
         s, t = self.student, self.teacher
         if s.task == "math":
-            user = prompts.math_user(row, 0)
-            ids = s.math_prefix(user)
+            user = prompts.math_user(row).removesuffix(prompts.MATH_DIRECT) + prompts.MATH_DIAGNOSIS
+            ids = s.math_prefix(user) + encode(s.tokenizer, "The")
             sp = s.text_batch([ids])
-            tp = t.text_batch([t.math_prefix(prompts.MATH_RULES + "\n" + user)])
+            tp = t.text_batch(
+                [t.math_prefix(prompts.MATH_RULES + "\n" + user) + encode(t.tokenizer, "The")]
+            )
             s.check_boundary(prompts.MATH_SUFFIX)
         else:
             image = open_image(root / row["image"])
@@ -96,17 +122,28 @@ class Online:
                 batch = s.text_batch([ids + tokens + encode(s.tokenizer, prompts.MATH_SUFFIX)])
             else:
                 text = s.tokenizer.decode(tokens, skip_special_tokens=True).strip()
-                query = prompts.EV_VERDICT if s.task == "evade" else prompts.HM_DECISION_SUFFIX
-                verdict = messages + [
-                    {"role": "assistant", "content": text},
-                    {"role": "user", "content": query},
-                ]
-                batch = s.vision_batch([image], verdict)
-            z = s.margin(batch)[0]
+                batch = s.vision_batch([image], prompts.continuation(s.task, messages, text))
+                if self.vanilla:
+                    teacher_batch = t.vision_batch(
+                        [image], prompts.continuation(s.task, context, text, teacher=True)
+                    )
+                    if s.task == "hm":
+                        with torch.no_grad():
+                            target = float(torch.sigmoid(t.margin(teacher_batch)[0] / 4))
             zs = zt = None
             if tokens:
                 with torch.no_grad():
                     zt = evidence_logits(t, tp, tokens)
                 zs = evidence_logits(s, sp, tokens)
-            losses.append(opcd_loss(z, target, zs, zt, trust, self.weight))
+            if self.vanilla and s.task == "evade":
+                with torch.no_grad():
+                    vt = decision_distribution(t, teacher_batch)
+                vs = decision_distribution(s, batch)
+                losses.append(full_vocab_vanilla(zs, zt, vs, vt))
+            else:
+                z = s.margin(batch)[0]
+                loss = opcd_loss(z, target, zs, zt, trust, self.weight)
+                if not tokens and s.task == "math":
+                    loss = (1 - self.weight) * loss
+                losses.append(loss)
         return torch.stack(losses).mean()

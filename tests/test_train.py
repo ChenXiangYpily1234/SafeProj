@@ -61,3 +61,36 @@ def test_only_evidence_gets_the_trust_discount():
     assert verdict.grad.item() == pytest.approx(0.09)
     assert teacher.grad is None
     assert student.grad.abs().sum() > 0
+
+
+def test_vanilla_evade_normalizes_over_evidence_and_verdict():
+    from safeproj.opcd import full_vocab_vanilla
+
+    student = torch.tensor([[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]], requires_grad=True)
+    teacher = torch.log(torch.tensor([[0.1, 0.9], [0.5, 0.5], [0.2, 0.8]])).requires_grad_()
+    result = full_vocab_vanilla(student[:-1], teacher[:-1], student[-1:], teacher[-1:])
+    assert result.item() == pytest.approx((0.5108256238 + 0.22314355) / 3)
+    result.backward()
+    assert teacher.grad is None and student.grad[2].abs().sum() > 0
+
+
+def test_transfer_administer_internvl_tokens():
+    from safeproj.transfer import replace_visual_embeddings
+
+    embeddings = torch.zeros(2, 4, 3)
+    images = torch.arange(12).reshape(2, 2, 3).float()
+    mask = torch.tensor([[1, 0, 0, 1], [0, 1, 1, 0]], dtype=torch.bool)
+    out = replace_visual_embeddings(embeddings, mask, images)
+    torch.testing.assert_close(out[mask], images.flatten(0, 1))
+    with pytest.raises(ValueError):
+        replace_visual_embeddings(embeddings, ~torch.zeros_like(mask), images)
+
+
+def test_constant_rate_for_appendix_transfer_runs():
+    from safeproj.train import Schedule
+
+    plan = Schedule("evade", 7332, 28, 1, 0, "constant")
+    assert plan.checkpoints == {262}
+    assert all(plan.scale(i) == 1 for i in (1, 42, 262))
+    assert Schedule("hm", 8500, 64, 1, 0, "constant").checkpoints == {133}
+    assert Schedule("evade", 7332, 64, 3, 5).checkpoints == {345}

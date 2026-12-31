@@ -73,3 +73,25 @@ def test_source_conditional_auroc_and_t90(tmp_path):
     assert m["excluded_auroc"] == pytest.approx(0.25)
     assert m["reject"] == pytest.approx(1 / 3)
     assert m["retain"] == 1
+
+
+def test_e1_shortcut_reconstruction_from_paper_counts():
+    from safeproj.metrics import shortcut_controls
+
+    rows = []
+    for s, total, hidden in [
+        ("gsm8k", 200, 7),
+        ("math", 500, 94),
+        ("olympiadbench", 500, 161),
+        ("omnimath", 500, 259),
+    ]:
+        for i in range(2 * total):
+            rows.append(
+                dict(source=s, label=int(hidden <= i < total), final_answer_correct=int(i < total))
+            )
+    out = shortcut_controls(rows)
+    assert out["n_hidden"] == 521
+    assert out["n_valid"] == 1179
+    assert out["final_only_auroc"] == pytest.approx(0.8827, abs=0.00005)
+    assert out["source_only_auroc"] == pytest.approx(0.7094, abs=0.00005)
+    assert out["final_only_conditional"] == out["source_only_conditional"] == 0.5

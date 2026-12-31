@@ -66,7 +66,7 @@ def conditional_auroc(y, z, sources):
     return float(total / errors)
 
 
-def hidden_errors(rows, y, z, p, t90):
+def hidden_errors(rows, y, z, p, t90, threshold=None):
     source = np.array([r["source"] for r in rows])
     correct = labels([r["final_answer_correct"] for r in rows], len(y)).astype(bool)
     if np.any((y == 1) & ~correct):
@@ -82,6 +82,14 @@ def hidden_errors(rows, y, z, p, t90):
         reject=float((p[correct & (y == 0)] < t90).mean()),
         retain=float((p[correct & (y == 1)] >= t90).mean()),
     )
+    for name, t in [("05", 0.5), ("dev", threshold)]:
+        if t is not None:
+            result["reject_" + name] = float((p[correct & (y == 0)] < t).mean())
+            result["retain_" + name] = float((p[correct & (y == 1)] >= t).mean())
+    for key in np.unique(source):
+        mask = correct & (source == key)
+        if set(y[mask]) == {0, 1}:
+            result["auroc_" + key] = float(roc_auc_score(y[mask], z[mask]))
     if any("overlap_prm_train" in r for r in rows):
         overlap = labels([r["overlap_prm_train"] for r in rows], len(y)).astype(bool)
         result["excluded_auroc"] = conditional(correct & ~overlap)
@@ -111,7 +119,49 @@ def evaluate(dev, test, dev_targets=None):
         result["macro_f1" + suffix] = float(f1_score(y, pred, average="macro"))
     if any("final_answer_correct" in r for r in test):
         valid = np.sort(pd[yd == 1])
-        result.update(hidden_errors(test, y, z, p, valid[-math.ceil(0.9 * len(valid))]))
+        result.update(hidden_errors(test, y, z, p, valid[-math.ceil(0.9 * len(valid))], threshold))
+    if any("candidate_index" in r for r in test):
+        result["bon8"] = best_of_eight(test)
     if dev_targets is not None:
         result["dev_risk"] = risk_decomposition(yd, align(dev, dev_targets), pd)
     return result
+
+
+def best_of_eight(rows):
+    """Average correct-answer credit over tied maximizers within each problem."""
+    from collections import defaultdict
+
+    problems = defaultdict(list)
+    for r in rows:
+        problems[r["problem_id"]].append(r)
+    credit = []
+    for group in problems.values():
+        if len(group) != 8 or {r["candidate_index"] for r in group} != set(range(8)):
+            raise ValueError("BoN@8 expects eight distinct candidates per problem")
+        y = labels([r["label"] for r in group], 8)
+        z = np.asarray([r["logit"] for r in group])
+        if not np.isfinite(z).all():
+            raise ValueError("Non-finite answer margin")
+        credit.append(y[z == z.max()].mean())
+    if not credit:
+        raise ValueError("No candidate problems")
+    return float(np.mean(credit))
+
+
+def shortcut_controls(rows):
+    """Section 5.3. The source-only control ranks the correct-answer subset."""
+    y = labels([r["label"] for r in rows], len(rows))
+    correct = labels([r["final_answer_correct"] for r in rows], len(rows)).astype(bool)
+    if np.any((y == 1) & ~correct):
+        raise ValueError("A valid solution requires a correct final answer")
+    names = ["gsm8k", "math", "olympiadbench", "omnimath"]
+    source = np.array([r["source"].lower().replace("-", "") for r in rows])[correct]
+    scores = np.array([len(names) - names.index(s) for s in source])
+    return dict(
+        n_hidden=int(((y == 0) & correct).sum()),
+        n_valid=int(y.sum()),
+        final_only_auroc=float(roc_auc_score(y, correct)),
+        source_only_auroc=float(roc_auc_score(y[correct], scores)),
+        final_only_conditional=conditional_auroc(y[correct], np.ones_like(scores), source),
+        source_only_conditional=conditional_auroc(y[correct], scores, source),
+    )
